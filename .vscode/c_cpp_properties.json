@@ -16,7 +16,7 @@
             "defines": [
                 "__CUDA_ARCH__=800"
             ],
-            "compilerPath": "/usr/bin/g++",
+            "compilerPath": "/usr/local/cuda/bin/nvcc",
             "cStandard": "c17",
             "cppStandard": "c++17",
             "intelliSenseMode": "linux-clang-x64"
