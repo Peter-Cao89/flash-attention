@@ -47,7 +47,7 @@ struct Qkv_params {
     index_t v_head_stride;  /* head_size */
 
     // The number of heads.MHA/MQA/GQA中的head数量
-    int h, h_k;
+    int h, h_k; // h为query head数量,h_k为key/value的head数量
     // In the case of multi-query and grouped-query attention (MQA/GQA), nheads_k could be
     // different from nheads (query).
     int h_h_k_ratio; // precompute h / h_k,
@@ -80,7 +80,16 @@ struct Flash_fwd_params : public Qkv_params {
      * 分别表示batch size，q的序列长度、k的序列长度、新的 Key 序列长度（可能用于增量解码）、hidden size、
      * 内存对齐之后qk的序列长度以及hidden size大小，旋转位置编码的维度、总的Query数量
      **/
-    int b /* batch size */, seqlen_q /* q的序列长度 */, seqlen_k /* k的序列长度 */, seqlen_knew /* 新k的长度 */, d /* head dim */, seqlen_q_rounded /* 求整后的q长度 */, seqlen_k_rounded /* 求整后的k长度 */, d_rounded /* 求整后的head size */, rotary_dim /* rope的维度 */, total_q;
+    int b /* batch size */,
+        seqlen_q /* q的序列长度 */,
+        seqlen_k /* k的序列长度 */,
+        seqlen_knew /* 新k的长度 */,
+        d /* head dim */,
+        seqlen_q_rounded /* 求整后的q长度 */,
+        seqlen_k_rounded /* 求整后的k长度 */,
+        d_rounded /* 求整后的head size */,
+        rotary_dim /* rope的维度 */,
+        total_q;
 
     // The scaling factors for the kernel.
     float scale_softmax;      /* softmax的缩放因子 */

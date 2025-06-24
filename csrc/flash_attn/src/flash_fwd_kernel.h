@@ -202,17 +202,20 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
                             make_shape(binfo.actual_seqlen_k, params.h_k, params.d),
                             make_stride(params.k_row_stride, params.k_head_stride, _1{}));
     /* 使用local_tile读取 */
-    Tensor gK = local_tile(mK(_, bidh / params.h_h_k_ratio, _), Shape<Int<kBlockN>, Int<kHeadDim>>{},
-                           make_coord(_, 0));  // (kBlockN, kHeadDim, nblocksN)
+    Tensor gK = local_tile(mK(_, bidh / params.h_h_k_ratio, _),
+                           Shape<Int<kBlockN>, Int<kHeadDim>>{},
+                           make_coord(_, 0)); // (kBlockN, kHeadDim, nblocksN)
     Tensor mV = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.v_ptr)
                                           + binfo.k_offset(params.v_batch_stride, params.v_row_stride, bidb)),
                             make_shape(binfo.actual_seqlen_k, params.h_k, params.d),
                             make_stride(params.v_row_stride, params.v_head_stride, _1{}));
-    Tensor gV = local_tile(mV(_, bidh / params.h_h_k_ratio, _), Shape<Int<kBlockN>, Int<kHeadDim>>{},
-                           make_coord(_, 0));  // (kBlockN, kHeadDim, nblocksN)
-    Tensor gP = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.p_ptr) + row_offset_p),
-                            Shape<Int<kBlockM>, Int<kBlockN>>{},
-                            make_stride(params.seqlen_k_rounded, _1{}));
+    Tensor gV = local_tile(mV(_, bidh / params.h_h_k_ratio, _),
+                           Shape<Int<kBlockN>, Int<kHeadDim>>{},
+                           make_coord(_, 0)); // (kBlockN, kHeadDim, nblocksN)
+    Tensor gP = make_tensor(
+        make_gmem_ptr(reinterpret_cast<Element *>(params.p_ptr) + row_offset_p),
+        Shape<Int<kBlockM>, Int<kBlockN>>{},
+        make_stride(params.seqlen_k_rounded, _1{}));
     /**
      * 创建Q的shared memory tensor
      * 调用make_smem_ptr函数将smem_创建为一个共享内存Tensor，布局采用的
@@ -258,11 +261,12 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
     typename Kernel_traits::TiledMma tiled_mma;
     auto thr_mma = tiled_mma.get_thread_slice(tidx);
     /**
-     * 负责切分出每个线程对应的Fragment
-     * 每个线程位于寄存器上tensor
-     * 参考链接https://github.com/NVIDIA/cutlass/issues/1052#issuecomment-1680718745，
+     * 负责切分出每个线程对应的Fragment，
+     * 也就是每个线程在寄存器上tensor
+     *  参考链接https://github.com/NVIDIA/cutlass/issues/1052#issuecomment-1680718745，
      * tS指的是MMA中覆盖线程的布局，
      * tSrQ理解为一个寄存器(register)张量Q按照S覆盖的线程布局进行分区
+     */
      */
     Tensor tSrQ  = thr_mma.partition_fragment_A(sQ);                           // (MMA,MMA_M,MMA_K)
     Tensor tSrK  = thr_mma.partition_fragment_B(sK);                           // (MMA,MMA_N,MMA_K)
@@ -401,12 +405,18 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
      */
     clear(acc_o);
 
+    // 声明softmax对象的实例
     flash::Softmax<2 * size<1>(acc_o)> softmax;
 
-    const float alibi_slope = (!Has_alibi || params.alibi_slopes_ptr == nullptr)
-                                  ? 0.0f
-                                  : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
-    flash::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
+    const float alibi_slope =
+        !Has_alibi || params.alibi_slopes_ptr == nullptr
+            ? 0.0f
+            : reinterpret_cast<float *>(params.alibi_slopes_ptr)
+                      [bidb * params.alibi_slopes_batch_stride + bidh] /
+                  params.scale_softmax;
+    flash::Mask<Is_causal, Is_local, Has_alibi> mask(
+        binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left,
+        params.window_size_right, alibi_slope);
 
     // For performance reason, we separate out two kinds of iterations:
     // those that need masking on S, and those that don't.
@@ -416,14 +426,20 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
     // If not even_N, then seqlen_k might end in the middle of a block. In that case we need to
     // mask 2 blocks (e.g. when kBlockM == kBlockN), not just 1.
-    constexpr int n_masking_steps = (!Is_causal && !Is_local)
-                                        ? 1
-                                        : ((Is_even_MN && Is_causal) ? cute::ceil_div(kBlockM, kBlockN) : cute::ceil_div(kBlockM, kBlockN) + 1);
+    constexpr int n_masking_steps =
+        (!Is_causal && !Is_local) // 判断是否为causal或local
+            ? 1 // 如果不是casual或local注意力，则不需要mask
+            : ((Is_even_MN && Is_causal) // 判断MN是否为偶数
+                   ? cute::ceil_div(kBlockM, kBlockN)// 如果是causal且MN是偶数，则masking步数为kBlockM//kBlockN
+                   : cute::ceil_div(kBlockM, kBlockN) + 1);
 
 #pragma unroll
-    for (int masking_step = 0; masking_step < n_masking_steps; ++masking_step, --n_block) {
+    for (int masking_step = 0; masking_step < n_masking_steps;
+         ++masking_step, --n_block) {
         /* 分配S张量，Shape为B_r * B_c */
-        Tensor acc_s = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_M, MMA_N)
+        Tensor acc_s = partition_fragment_C(
+            tiled_mma,
+            Shape<Int<kBlockM>, Int<kBlockN>>{}); // (MMA=4, MMA_M, MMA_N)
         /* 将S张量清0 */
         clear(acc_s);
         /* 等待所有的cp.async指令执行完成 */
@@ -432,20 +448,22 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
         // Advance gV
         if (masking_step > 0) {
-            flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV(_, _, _, n_block), tVsV, tKVcKV, tKVpKV);
+            flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV,
+                                                        tVgV(_, _, _, n_block),
+                                                        tVsV, tKVcKV, tKVpKV);
         } else {
             // Clear the smem tiles to account for predicated off loads
             flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
-                gmem_tiled_copy_QKV, tVgV(_, _, _, n_block), tVsV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN
-            );
+                gmem_tiled_copy_QKV, tVgV(_, _, _, n_block), tVsV, tKVcKV,
+                tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN);
         }
         cute::cp_async_fence();
 
         /* 执行QK的矩阵乘法，并将结果放置于acc_s中 */
         flash::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs>(
-            acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q, smem_tiled_copy_K,
-            smem_thr_copy_Q, smem_thr_copy_K
-        );
+            acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma, smem_tiled_copy_Q,
+            smem_tiled_copy_K, smem_thr_copy_Q, smem_thr_copy_K);
+
         // if (cute::thread0()) { print(acc_s); }
         if constexpr (Is_softcap) {
             apply_softcap(acc_s, params.softcap);
@@ -453,15 +471,18 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
 
         /* 对S矩阵应用mask操作 */
         mask.template apply_mask<Is_causal, Is_even_MN>(
-            acc_s, n_block * kBlockN, m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4, kNWarps * 16
-        );
+            acc_s, n_block * kBlockN,
+            m_block * kBlockM + (tidx / 32) * 16 + (tidx % 32) / 4,
+            kNWarps * 16);
 
         flash::cp_async_wait<0>();
         __syncthreads();
         if (n_block > n_block_min) {
-            flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tKgK(_, _, _, n_block - 1), tKsK, tKVcKV, tKVpKV);
-            // This cp_async_fence needs to be in the if block, otherwise the synchronization
-            // isn't right and we get race conditions.
+            flash::copy</*Is_even_MN=*/true, Is_even_K>(
+                gmem_tiled_copy_QKV, tKgK(_, _, _, n_block - 1), tKsK, tKVcKV,
+                tKVpKV);
+            // This cp_async_fence needs to be in the if block, otherwise the
+            // synchronization isn't right and we get race conditions.
             cute::cp_async_fence();
         }
 
