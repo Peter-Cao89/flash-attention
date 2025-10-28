@@ -30,36 +30,36 @@ class FlashAttnFwdSm90 {
 public:
 
     // Type Aliases
-    using CollectiveMainloop = CollectiveMainloop_;
+    using CollectiveMainloop = CollectiveMainloop_; /* 负责计算的核心部分 */
     using CollectiveEpilogue = CollectiveEpilogue_;
-    static constexpr bool Is_causal = CollectiveMainloop::Is_causal;
-    static constexpr bool Is_local = CollectiveMainloop::Is_local;
-    static_assert(CollectiveMainloop::Varlen == CollectiveEpilogue::Varlen);
-    static constexpr bool Has_softcap = CollectiveMainloop::Has_softcap;
-    static constexpr bool Varlen = CollectiveMainloop::Varlen;
-    static constexpr bool Split = CollectiveMainloop::Split;
-    static constexpr bool Is_FP8 = CollectiveMainloop::Is_FP8;
-    static constexpr bool Transpose_V = CollectiveMainloop::Transpose_V;
-    static constexpr bool AppendKV = CollectiveMainloop::AppendKV;
-    static constexpr bool HasQv = CollectiveMainloop::HasQv;
-    static constexpr bool Use_TMA_Q = CollectiveMainloop::Use_TMA_Q;
-    static constexpr bool Use_TMA_KV = CollectiveMainloop::Use_TMA_KV;
-    static constexpr bool Use_TMA_O = CollectiveEpilogue::Use_TMA_O;
-    static constexpr bool PackGQA = CollectiveMainloop::PackGQA;
-    static constexpr int NumProducerThreads = CollectiveMainloop::NumProducerThreads;
-    static constexpr bool SameHeadDim = CollectiveMainloop::SameHeadDim;
-    static constexpr bool LargeHeadDimV = CollectiveMainloop::LargeHeadDimV;
-    static_assert(CollectiveMainloop::LargeHeadDimV == CollectiveEpilogue::LargeHeadDimV);
-    using SeqlenInfo_t = typename CollectiveMainloop::SeqlenInfo_t;
+    static constexpr bool Is_causal = CollectiveMainloop::Is_causal;                       /* 决定是否使用causal注意力，即只关注当前及之前的位置 */
+    static constexpr bool Is_local = CollectiveMainloop::Is_local;                         /* 决定是否是local attention */
+    static_assert(CollectiveMainloop::Varlen == CollectiveEpilogue::Varlen);               /* 强制要求主循环和后处理阶段在是否处理变长序列上保持一致。*/
+    static constexpr bool Has_softcap = CollectiveMainloop::Has_softcap;                   /* 决定是否包含softcap(soft clipping)机制，用于限制 Softmax 输入的数值范围。 */
+    static constexpr bool Varlen = CollectiveMainloop::Varlen;                             /* 是否支持变长度 */
+    static constexpr bool Split = CollectiveMainloop::Split;                               /* 决定是否采用split计算策略 */
+    static constexpr bool Is_FP8 = CollectiveMainloop::Is_FP8;                             /* 是否使用FP8 */
+    static constexpr bool Transpose_V = CollectiveMainloop::Transpose_V;                   /* 矩阵是否要转置矩阵V */
+    static constexpr bool AppendKV = CollectiveMainloop::AppendKV;                         /* 决定是否要将新的KV添加到现有的KV Cache中(用于推理阶段) */
+    static constexpr bool HasQv = CollectiveMainloop::HasQv;                               /* 决定是否执行Q*V的计算 */
+    static constexpr bool Use_TMA_Q = CollectiveMainloop::Use_TMA_Q;                       /* 是否使用TMA来加载Q */
+    static constexpr bool Use_TMA_KV = CollectiveMainloop::Use_TMA_KV;                     /* 是否使用TMA来加载KV */
+    static constexpr bool Use_TMA_O = CollectiveEpilogue::Use_TMA_O;                       /* 是否使用TMA存储输出O */
+    static constexpr bool PackGQA = CollectiveMainloop::PackGQA;                           /* 是否对GQA进行打包 */
+    static constexpr int NumProducerThreads = CollectiveMainloop::NumProducerThreads;      /* 定义Producer数据的线程数量 */
+    static constexpr bool SameHeadDim = CollectiveMainloop::SameHeadDim;                   /* 决定QKV是否有相同的head维度 */
+    static constexpr bool LargeHeadDimV = CollectiveMainloop::LargeHeadDimV;               /* 决定V的Head维度是否较大，可能会触发不同的split策略 */
+    static_assert(CollectiveMainloop::LargeHeadDimV == CollectiveEpilogue::LargeHeadDimV); /* 强制要求两个阶段对 V 的大 Head Dimension 的处理逻辑保持一致。 */
+    using SeqlenInfo_t = typename CollectiveMainloop::SeqlenInfo_t;/* 序列长度信息类型，用于传递和处理变长序列的元数据。 */
 
     // Mainloop derived types
-    using TileShape_MNK_PV = typename CollectiveMainloop::TileShape_MNK_PV;
-    using TiledMmaPV = typename CollectiveMainloop::TiledMmaPV;
-    using ArchTag = typename CollectiveMainloop::ArchTag;
-    using ClusterShape = typename CollectiveMainloop::ClusterShape;
-    using MainloopArguments = typename CollectiveMainloop::Arguments;
-    using MainloopParams = typename CollectiveMainloop::Params;
-    using BarrierQ = std::conditional_t<Use_TMA_Q, cutlass::arch::ClusterTransactionBarrier, cutlass::arch::ClusterBarrier>;
+    using TileShape_MNK_PV = typename CollectiveMainloop::TileShape_MNK_PV;                                                  /* 定义了 M,N,K 维度上的Tile Shape，这是控制GEMM性能的关键。 */
+    using TiledMmaPV = typename CollectiveMainloop::TiledMmaPV;                                                              /* 定义PV矩阵的MMA操作类型 */
+    using ArchTag = typename CollectiveMainloop::ArchTag;                                                                    /* 硬件架构标签 */
+    using ClusterShape = typename CollectiveMainloop::ClusterShape;                                                          /* 定义了Cluster的shape */
+    using MainloopArguments = typename CollectiveMainloop::Arguments;                                                        /* 定义mainloop的host端参数 */
+    using MainloopParams = typename CollectiveMainloop::Params;                                                              /* 定义Mainloop的设备端参数 */
+    using BarrierQ = std::conditional_t<Use_TMA_Q, cutlass::arch::ClusterTransactionBarrier, cutlass::arch::ClusterBarrier>; /* 定义加载Q的barrier类型，根据不同架构类型选择不同 */
 
     // Epilogue derived types
     using EpilogueArguments = typename CollectiveEpilogue::Arguments;
@@ -71,11 +71,11 @@ public:
     using TileSchedulerArguments = typename flash::TileSchedulerArguments;
     using TileSchedulerParams = typename TileScheduler::Params;
 
-    static constexpr uint32_t NumLoadWarpGroups = 1;
-    static constexpr uint32_t NumMmaWarpGroups = CUTE_STATIC_V(size(TiledMmaPV{})) / cutlass::NumThreadsPerWarpGroup;
-    static constexpr uint32_t MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMmaPV{})) + (NumLoadWarpGroups * cutlass::NumThreadsPerWarpGroup);
-    static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
-    static_assert(NumMmaWarpGroups == 1 || NumMmaWarpGroups == 2 || NumMmaWarpGroups == 3);
+    static constexpr uint32_t NumLoadWarpGroups = 1;                                                                                          /* 设置负责load的warp group数量为1 */
+    static constexpr uint32_t NumMmaWarpGroups = CUTE_STATIC_V(size(TiledMmaPV{})) / cutlass::NumThreadsPerWarpGroup;                         /* 通过TiledMmaPV计算得出consumer的warpgroup数量 */
+    static constexpr uint32_t MaxThreadsPerBlock = CUTE_STATIC_V(size(TiledMmaPV{})) + (NumLoadWarpGroups * cutlass::NumThreadsPerWarpGroup); /* 计算每个CTA中最大的线程数 */
+    static constexpr uint32_t MinBlocksPerMultiprocessor = 1;                                                                                 /* 每个 SM 的最小 Block 数 */
+    static_assert(NumMmaWarpGroups == 1 || NumMmaWarpGroups == 2 || NumMmaWarpGroups == 3);                                                   /* 限制NumMmaWarpGroups只能是1,2或3，这是对(NVIDIA Hopper 架构)的优化配置约束。 */
 
     /// Register requirement for Load and Math WGs
     // If we use cp.async to load K and V, we need more registers for the producer WG.
@@ -93,6 +93,11 @@ public:
     static constexpr int mainloop_smem_padding = mainloop_smem_padding_ < 0 ? 0 : mainloop_smem_padding_;
     struct SharedStorage {
         struct TensorStorage : cute::aligned_struct<128, _1> {
+            /**
+             * 使用union实现内存重叠。mainloop与epilogue成员变量共享同一块地址。
+             * smem_o(在epilogue结构中)应该与smem_v(在mainloop结构中)的起始位置对齐。
+             * padding_： 确保当 epilogue 结构大于 mainloop 结构时，mainloop 结构内有足够的空间，使得 epilogue 可以安全地覆盖这块内存。
+             *  */
             union {
                 struct {
                     cute::array<uint32_t, mainloop_smem_padding / sizeof(uint32_t)> padding_;
@@ -102,6 +107,7 @@ public:
                 typename CollectiveEpilogue::TensorStorage epilogue;
             };
         } tensors;
+        /* 确保所有同步原语（如 Barrier）都 16 字节对齐， */
         struct PipelineStorage : cute::aligned_struct<16, _1> {
             alignas(16) BarrierQ barrier_Q;
             alignas(16) BarrierQ barrier_Qv;

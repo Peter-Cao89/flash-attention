@@ -14,7 +14,13 @@ namespace flash {
 
 using namespace cute;
 
-template <int kBlockN, int kHeadDim, int kHeadDimV, int NumThreads, typename Element, bool KV_Same_Iter=false, int LoadsPerRow_LB=1>
+template <int kBlockN,               /* Q的sequence方向的分块大小 */
+          int kHeadDim,              /* Key的head维度大小 */
+          int kHeadDimV,             /* value的head维度大小 */
+          int NumThreads,            /* 每个线程块中的线程数量 */
+          typename Element,          /* 元素类型 */
+          bool KV_Same_Iter = false, /* 表示K和V是否在同一个迭代中被加载。*/
+          int LoadsPerRow_LB = 1>    /* 在K方向每行加载数量的下限。对于rotary很有用，我们希望在算子中每行至少两次加载 */
 struct PagedKVManager {
     // If KV_Same_Iter=false, then we do load_page_table(0), load_K(0), load_page_table(1), load_K(1), load_V(0),
     // load_page_table(2), load_K(2), load_V(1), etc.
@@ -23,43 +29,48 @@ struct PagedKVManager {
     // LoadsPerRow_LB is the lower bound on number of loads per row in the K direction. This is useful for
     // rotary where we want each thread to have at least 2 loads per row.
 
-    static constexpr bool SameHeadDim = (kHeadDim == kHeadDimV);
-    static constexpr int kHeadDimGCD = cute::gcd(kHeadDim, kHeadDimV);
+    static constexpr bool SameHeadDim = (kHeadDim == kHeadDimV);       /* K与V是否head数量一样 */
+    static constexpr int kHeadDimGCD = cute::gcd(kHeadDim, kHeadDimV); /* Dk与Dv的最大公约数，用于确定加载粒度。*/
 
     // We use CpAsync for K and V if PagedKV, since TMA doesn't work there
-    static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
+    static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);/* 每次全局加载的元素数量。bf16每次加载8个,fp8每次加载16个元素 */
     static_assert(kHeadDimGCD % kGmemElemsPerLoad == 0, "Headdim and HeaddimV must be a multiple of kGmemElemsPerLoad");
     // We want each "row" to have 64 elements (128 bytes, i.e. 1 cache line). E.g. if hdim=128, we want each
     // thread to have 4 loads in the M direction and 2 vectorized load in the K direction.
     // In the case of PackGQA, this reduces the number of times we need to call divmod.
     static_assert(kHeadDimGCD % LoadsPerRow_LB == 0, "Headdim and HeaddimV must be a multiple of LoadsPerRow_LB");
-    static constexpr int kBytePerRow = kHeadDimGCD / LoadsPerRow_LB * sizeof(Element);
-    static constexpr int kBlockKGmem = (kBytePerRow % 128 == 0 ? 128 : (kBytePerRow % 64 == 0 ? 64 : 32)) / sizeof(Element);
-    static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerLoad;
+    static constexpr int kBytePerRow = kHeadDimGCD / LoadsPerRow_LB * sizeof(Element);                                       /* 一个行切片的字节数，理想是61或128字节 */
+    static constexpr int kBlockKGmem = (kBytePerRow % 128 == 0 ? 128 : (kBytePerRow % 64 == 0 ? 64 : 32)) / sizeof(Element); /* 内存块/行切片的元素数量，例如:64或32或16 */
+    static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerLoad;                                               /* 全局内存中，加载一个逻辑行所需的线程数，例如64/8=8 */
     static_assert(NumThreads % kGmemThreadsPerRow == 0, "NumThreads must be a multiple of kGmemThreadsPerRow");
     // We assume threads loading the same row are in the same warp. This is for an optimization in PagedKV where
     // these threads share the same page table entry and share the work of computing pointers to paged K and paged V.
     static_assert(cutlass::NumThreadsPerWarp % kGmemThreadsPerRow == 0, "kGmemThreadsPerRow must divide NumThreadsPerWarp");
+    /* 定义原子拷贝操作，使用SM80的cp.async.ca.cg指令，对越界数据用0填充 */
     using GmemCopyAtomCpAsync = cute::Copy_Atom<SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>, Element>;
+    /* KV原子异步拷贝的线程逻辑布局，线程被分组为kGmemThreadsPerRow的行 */
     using GmemLayoutAtomKVCpAsync = Layout<Shape <Int<NumThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
                                            Stride<Int<kGmemThreadsPerRow>, _1>>;
-    using GmemTiledCopyKVCpAsync = decltype(
-        make_tiled_copy(GmemCopyAtomCpAsync{},
-                        GmemLayoutAtomKVCpAsync{},
-                        Layout<Shape<_1, Int<kGmemElemsPerLoad>>>{}));  // Val layout, 8 or 16 vals per load
-    using GmemTiledCopyKVStore = decltype(
-        make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{},
-                        GmemLayoutAtomKVCpAsync{},
-                        Layout<Shape<_1, Int<kGmemElemsPerLoad>>>{}));  // Val layout, 8 or 16 vals per load
+    /* 定义完成的tiled copy函数体，使用cp.async将数据从GMEM拷贝到SMEM中 */
+    using GmemTiledCopyKVCpAsync = decltype(make_tiled_copy(GmemCopyAtomCpAsync{},                         /* 拷贝原子 */
+                                                            GmemLayoutAtomKVCpAsync{},                     /* 线程布局 */
+                                                            Layout<Shape<_1, Int<kGmemElemsPerLoad>>>{})); // Val layout, 8 or 16 vals per load
+    /* 定义将数据拷贝回GMEM的tiled copy函数体 */
+    using GmemTiledCopyKVStore = decltype(make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{},
+                                                          GmemLayoutAtomKVCpAsync{},
+                                                          Layout<Shape<_1, Int<kGmemElemsPerLoad>>>{})); // Val layout, 8 or 16 vals per load
 
+    /* 定义KV tensor的shape，维度有sequence length, head dim, head nums, batch size */
     using ShapeKV = cute::Shape<int32_t, int32_t, int32_t, int32_t>;  // (seqlen, d, head, batch)
     using StrideKV = cute::Stride<int64_t, _1, int64_t, int64_t>;
     using ShapePageTable = cute::Shape<int32_t, int32_t>;  // (batch, max_num_pages_per_seq)
     using StridePageTable = cute::Stride<int64_t, _1>;
 
+    /* 定义page table张量 */
     using TensorPageTable = decltype(make_tensor(make_gmem_ptr(static_cast<int const*>(nullptr)), ShapePageTable{}, StridePageTable{})(int(0), _));
     using TensorKV = decltype(make_tensor(make_gmem_ptr(static_cast<Element*>(nullptr)), ShapeKV{}, StrideKV{})(_, _, int(0), _));
     using GmemThrCopyKVCpAsync = decltype(GmemTiledCopyKVCpAsync{}.get_thread_slice(int(0)));
+    /* 定义thread-local的K/V tile的张量。tKpK与tVpV是bool掩码，用于边界检查 */
     using TensortKcK = decltype(GmemTiledCopyKVCpAsync{}.get_thread_slice(int(0)).partition_D(cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{})));
     using TensortKpK = decltype(make_tensor<bool>(make_shape(size<1>(TensortKcK{}), size<2>(TensortKcK{})), Stride<_0, _1>{}));
     using TensortVcV = decltype(GmemTiledCopyKVCpAsync{}.get_thread_slice(int(0)).partition_D(cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDimV>>{})));
@@ -72,20 +83,20 @@ struct PagedKVManager {
     // So each of those 8 threads will calculate the K_ptr and V_ptr for 11 / 8 = 2 rows.
     // We then use __shfl_sync to broadcast the pointers to the other threads in the warp.
     static_assert(CUTE_STATIC_V(size<1>(TensortKcK{})) == CUTE_STATIC_V(size<1>(TensortVcV{})));
-    static constexpr int kPageEntryPerThread = cute::ceil_div(size<1>(TensortKcK{}), kGmemThreadsPerRow);
-    using TensorPageOffset = decltype(make_tensor<cute::tuple<int, int>>(Shape<Int<kPageEntryPerThread>>{}));
-    using TensorKVPtr = decltype(make_tensor<Element*>(Shape<Int<kPageEntryPerThread>>{}));
+    static constexpr int kPageEntryPerThread = cute::ceil_div(size<1>(TensortKcK{}), kGmemThreadsPerRow);     /* 每个线程需要计算的page table条目数量。smem tile行数除以每行线程数 */
+    using TensorPageOffset = decltype(make_tensor<cute::tuple<int, int>>(Shape<Int<kPageEntryPerThread>>{})); /* 用于存储page ID和页面内偏移量，每个线程存储 kPageEntryPerThread 个。 */
+    using TensorKVPtr = decltype(make_tensor<Element *>(Shape<Int<kPageEntryPerThread>>{}));                  /* 用于存储算出的KV指针，每个线程存储kPageEntryPerThread个 */
 
     GmemTiledCopyKVCpAsync gmem_tiled_copy_kv;
     cutlass::FastDivmod const &page_size_divmod;
     cutlass::FastDivmod const &blockN_per_page_size_divmod;
-    int const thread_idx;
-    int const seqlen_k;
+    int const thread_idx;/* 线程id */
+    int const seqlen_k;/* k的序列长度 */
     int const leftpad_k;
-    int const* const ptr_page_table;
+    int const *const ptr_page_table; /* page table的指针 */
     GmemThrCopyKVCpAsync const gmem_thr_copy_kv;
-    TensorPageTable mPageTable;
-    TensorKV mK_paged, mV_paged;
+    TensorPageTable mPageTable;  /* 存放 page table的tensor */
+    TensorKV mK_paged, mV_paged; /* 存放paged K/V的tensor */
     TensortKpK tKpK;
     TensortVpV tVpV;
     TensorPageOffset tPrPageOffset;
@@ -120,16 +131,23 @@ struct PagedKVManager {
         tKpK = make_tensor<bool>(make_shape(size<1>(TensortKcK{}), size<2>(TensortKcK{})), Stride<_0, _1>{});
         Tensor cK = cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{});  // (BLK_N,BLK_K) -> (blk_n,blk_k)
         Tensor tKcK = gmem_thr_copy_kv.partition_S(cK);
-        #pragma unroll
-        for (int k = 0; k < size<1>(tKpK); ++k) { tKpK(_0{}, k) = get<1>(tKcK(_0{}, _0{}, k)) < get<1>(shape_K); }
+#pragma unroll
+        for (int k = 0; k < size<1>(tKpK); ++k)
+        {
+            tKpK(_0{}, k) = get<1>(tKcK(_0{}, _0{}, k)) < get<1>(shape_K);
+        }
         Tensor tVpV_ = make_tensor<bool>(make_shape(size<1>(TensortVcV{}), size<2>(TensortVcV{})), Stride<_0, _1>{});
         Tensor cV = cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDimV>>{});  // (BLK_N,BLK_K) -> (blk_n,blk_k)
         Tensor tVcV = gmem_thr_copy_kv.partition_S(cV);
-        #pragma unroll
-        for (int k = 0; k < size<1>(tVpV_); ++k) { tVpV_(_0{}, k) = get<1>(tVcV(_0{}, _0{}, k)) < get<1>(shape_V); }
+#pragma unroll
+        for (int k = 0; k < size<1>(tVpV_); ++k)
+        {
+            tVpV_(_0{}, k) = get<1>(tVcV(_0{}, _0{}, k)) < get<1>(shape_V);
+        }
         tVpV = cute::conditional_return<SameHeadDim>(tKpK, tVpV_);
     };
 
+    /// @brief 该函数加载当前序列块`n_block`中的page table项
     template <bool Seqlenk_mask=false, bool First_iter=false>
     CUTLASS_DEVICE
     void load_page_table(const int n_block) {
@@ -140,7 +158,7 @@ struct PagedKVManager {
         #pragma unroll
         for (int i = 0; i < kPageEntryPerThread; ++i) {
             int const row = i * NumThreads + (thread_idx % kGmemThreadsPerRow) * (NumThreads / kGmemThreadsPerRow) + (thread_idx / kGmemThreadsPerRow);
-            int const row_idx = n_block * kBlockN + row;
+            int const row_idx = n_block * kBlockN + row;/* K序列中国的绝对索引 */
             int page_idx, page_offset;
             page_idx = page_size_divmod.divmod(page_offset, row_idx + leftpad_k);
             // Add the condition (i + 1) * NumThreads <= kBlockN since that is an upper bound of row
@@ -149,7 +167,10 @@ struct PagedKVManager {
             tPrPageOffset[i] = {page, page_offset};
             // if (cute::thread0()) { printf("row = %d, page_idx = %d, page_offset = %d, page = %d, leftpad_k = %d, seqlen_k = %d\n", row, page_idx, page_offset, page, leftpad_k, seqlen_k); }
         }
-        if constexpr (First_iter && !KV_Same_Iter) { compute_V_ptr(); }
+        if constexpr (First_iter && !KV_Same_Iter)
+        {
+            compute_V_ptr();
+        }
     };
 
     template <bool First_iter=false>
@@ -186,11 +207,12 @@ struct PagedKVManager {
 
     CUTLASS_DEVICE
     TensorKVPtr compute_K_ptr() {
+        /* thread-local tensor，用于存放指针 */
         Tensor tPrKPtr = make_tensor<Element*>(Shape<Int<kPageEntryPerThread>>{});
         #pragma unroll
         for (int i = 0; i < kPageEntryPerThread; ++i) {
-            auto [page, page_offset] = tPrPageOffset[i];
-            tPrKPtr[i] = &mK_paged(page_offset, _0{}, page);
+            auto [page, page_offset] = tPrPageOffset[i];     /* 获取page以及page_offset，用于索引 */
+            tPrKPtr[i] = &mK_paged(page_offset, _0{}, page); /* 根据索引获取分页的K tensor，并存放得到的指针 */
         }
         return tPrKPtr;
     };
@@ -210,7 +232,7 @@ struct PagedKVManager {
         // Do we need bound check to make sure the row doesn't go above kBlockN
         static constexpr bool EvenN = kBlockN % CUTE_STATIC_V(shape<0>(GmemLayoutAtomKVCpAsync{})) == 0;
 
-        Tensor tPrKPtr = compute_K_ptr();
+        Tensor tPrKPtr = compute_K_ptr();/* 计算 */
 
         // Only for index calculation, since all the indices of thread 0 are known at compile time
         auto gmem_thr0_copy_kv = gmem_tiled_copy_kv.get_thread_slice(_0{});
