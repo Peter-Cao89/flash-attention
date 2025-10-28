@@ -232,7 +232,7 @@ struct PagedKVManager {
         // Do we need bound check to make sure the row doesn't go above kBlockN
         static constexpr bool EvenN = kBlockN % CUTE_STATIC_V(shape<0>(GmemLayoutAtomKVCpAsync{})) == 0;
 
-        Tensor tPrKPtr = compute_K_ptr();/* 计算 */
+        Tensor tPrKPtr = compute_K_ptr(); /* 计算 */
 
         // Only for index calculation, since all the indices of thread 0 are known at compile time
         auto gmem_thr0_copy_kv = gmem_tiled_copy_kv.get_thread_slice(_0{});

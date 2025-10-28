@@ -14,17 +14,25 @@ namespace flash {
 
 using namespace cute;
 
-template <int kBlockM, int kHeadDim, int NumThreads, typename Element>
+template <int kBlockM,      /* M维度block大小，即一次处理的Q序列长度块 */
+          int kHeadDim,     /* query的head维度 */
+          int NumThreads,   /* 每个线程块中的线程数量 */
+          typename Element> /* 元素数据类型 */
 struct PackGQAManager {
     // We use CpAsync for Q, since TMA doesn't work there
+    /* 每次load的元素数量(128-bit) */
     static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
+    /* 每次store的元素数量(128-bit) */
     static constexpr int kGmemElemsPerStore = kGmemElemsPerLoad;
     static_assert(kHeadDim % kGmemElemsPerLoad == 0, "Headdim must be a multiple of kGmemElemsPerLoad");
     // We want each "row" to have 64 elements (128 bytes, i.e. 1 cache line). E.g. if hdim=128, we want each
     // thread to have 4 loads in the M direction and 2 vectorized load in the K direction.
     // In the case of PackGQA, this reduces the number of times we need to call divmod.
+    /* 计算 Q 数据的每一行(一个完整的 Query 向量)在全局内存中占用的字节数。 */
     static constexpr int kBytePerRow = kHeadDim * sizeof(Element);
+    /* 确定用于线程协作的内存访问块大小（以元素计），通常对齐到 32、64 或 128 字节（即半个或一个 Cache Line）以优化缓存利用率。 */
     static constexpr int kBlockKGmem = (kBytePerRow % 128 == 0 ? 128 : (kBytePerRow % 64 == 0 ? 64 : 32)) / sizeof(Element);
+    /* 计算多少个线程共同加载/存储一行的部分数据。这是指针共享的基础。 */
     static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerLoad;
     static_assert(NumThreads % kGmemThreadsPerRow == 0, "NumThreads must be a multiple of kGmemThreadsPerRow");
     // We assume threads loading the same row are in the same warp. This is for an optimization in PagedKV where
@@ -249,7 +257,6 @@ struct PackGQAManager {
             }
         }
     };
-
 };
 
 } // namespace flash
