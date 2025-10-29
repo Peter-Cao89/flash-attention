@@ -606,8 +606,8 @@ struct CollectiveMainloopFwdSm90 {
     CUTLASS_DEVICE void
     load(Params const &params,           /* 设备端参数 */
          MainloopPipelineK pipeline_k,   /* 用于异步加载Q的pipeline */
-         MainloopPipelineV pipeline_v,   /*  */
-         MainloopPipelineVt pipeline_vt, /*  */
+         MainloopPipelineV pipeline_v,   /* 用于异步加载K的pipeline */
+         MainloopPipelineVt pipeline_vt, /* 用于异步加载V的pipeline */
          PipelineState &smem_pipe_write, /* producer线程的写入pipeline的状态 */
          SharedStorage &shared_storage,  /*  */
          SchedulerPrefetch const &scheduler_prefetch,
@@ -636,7 +636,10 @@ struct CollectiveMainloopFwdSm90 {
         /* 初始化SMEM中的tensor，Q,K */
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
-        /* 将Tensor K抓换为position独立 swizzled的布局。这是cutlass中的一个常用优化方式 */
+        /** 
+         * 将Tensor K转换为position独立swizzled的布局。这是cutlass中的一个常用优化方式
+         * 这是cutlass常用的优化，高效利用sharedmemory以提升性能，主要用于异步load/store
+         * */
         Tensor sK_pi = as_position_independent_swizzle_tensor(sK);
         // as_position_independent_swizzle_tensor makes address calculation easier when we do LDSM & STSM to transpose.
         // But it requires smem_vt and smem_v to be aligned to e.g 512 bytes.
@@ -664,30 +667,33 @@ struct CollectiveMainloopFwdSm90 {
         int const bidb_kv = params.kv_batch_idx == nullptr ? bidb : params.kv_batch_idx[bidb];
 
         // Prepare the TMA loads
-        uint32_t block_rank_in_cluster = cute::block_rank_in_cluster();
-        constexpr uint32_t cluster_shape_x = get<0>(ClusterShape());
+        uint32_t block_rank_in_cluster = cute::block_rank_in_cluster();/* cluster中集群的rank */
+        constexpr uint32_t cluster_shape_x = get<0>(ClusterShape());/* cluster shape的第一个维度 */
         uint2 cluster_local_block_id = {block_rank_in_cluster % cluster_shape_x, block_rank_in_cluster / cluster_shape_x};
 
         bool const is_varlen_q = Varlen && params.cu_seqlens_q;                                            /* q是变长度 */
         bool const is_varlen_k = Varlen && params.cu_seqlens_k;                                            /* k是变长度 */
         Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, !is_varlen_q ? bidb : 0); /* 获取Q的全局内存 */
-        Tensor mK_TMA = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, _);                /*  */
+        Tensor mK_TMA = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, _);                /* TMA加载的K矩阵 */
         auto shape_V = make_shape(params.headdim_v, get<0>(params.shape_K), get<2>(params.shape_K), get<3>(params.shape_K));
-        Tensor mVt_TMA = params.tma_load_V.get_tma_tensor(shape_V)(_, _, bidh_kv, _);
+        Tensor mVt_TMA = params.tma_load_V.get_tma_tensor(shape_V)(_, _, bidh_kv, _);/* TMA加载的V转置 */
 
         Tensor gQ = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{}));  // (M, K)
         // if (cute::thread0()) { printf("Varlen = %d, params.leftpad_k = %p, leftpad_k = %d\n", Varlen, params.leftpad_k, leftpad_k); }
         Tensor gK_TMA = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}, _0{}), mK_TMA), select<1, 2>(TileShape_MNK{}), make_coord(_, _0{}, _));  // (N, K, _, _)
         Tensor gVt_TMA = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_k, _0{}), mVt_TMA), select<1, 2>(TileShape_MNK_PV{}), make_coord(_0{}, _, _));  // (K, N, _, _)
 
+        /* TMA 加载Q */
         auto block_tma_Q = params.tma_load_Q.get_slice(_0{});
         Tensor tQgQ = group_modes<0, 3>(block_tma_Q.partition_S(gQ));  // (TMA)
         Tensor tQsQ = group_modes<0, 3>(block_tma_Q.partition_D(sQ));  // (TMA)
         if (Use_TMA_Q && thread_idx == 0) { prefetch(params.tma_load_Q, tQgQ); }
         // tma_partition doesn't handle position_independent_swizzle_tensor correctly, so we need to do it manually
+        /* TMA加载K */
         auto block_tma_K = params.tma_load_K.get_slice(cluster_local_block_id.x);
         Tensor tKgK_TMA = group_modes<0, 3>(block_tma_K.partition_S(gK_TMA));  // (TMA, k, batch)
         Tensor tKsK_TMA = group_modes<0, 3>(block_tma_K.partition_D(sK));  // (TMA, PIPE)
+        /* TMA加载V */
         auto block_tma_V = params.tma_load_V.get_slice(cluster_local_block_id.x);
         Tensor tVgVt_TMA = group_modes<0, 3>(block_tma_V.partition_S(gVt_TMA));  // (TMA, k, batch)
         Tensor tVsVt_TMA = group_modes<0, 3>(block_tma_V.partition_D(sVt));  // (TMA, PIPE)
@@ -835,8 +841,15 @@ struct CollectiveMainloopFwdSm90 {
 
             if ((SingleProducerWarp || warp_idx_in_warpgroup == 0) && cute::elect_one_sync()) {
                 shared_storage.pipelines.barrier_Q.arrive_and_expect_tx(TmaTransactionBytesQ);
-                copy(params.tma_load_Q.with(reinterpret_cast<typename cutlass::arch::ClusterTransactionBarrier::ValueType&>(shared_storage.pipelines.barrier_Q), 0 /*mcast_mask*/, !Split ? TMA::CacheHintSm90::EVICT_FIRST : TMA::CacheHintSm90::EVICT_LAST),
-                    tQgQ, tQsQ);
+                copy(params.tma_load_Q.with(
+                         reinterpret_cast<
+                             typename cutlass::arch::ClusterTransactionBarrier::
+                                 ValueType &>(
+                             shared_storage.pipelines.barrier_Q),
+                         0 /*mcast_mask*/,
+                         !Split ? TMA::CacheHintSm90::EVICT_FIRST
+                                : TMA::CacheHintSm90::EVICT_LAST),
+                     tQgQ, tQsQ);
                 if constexpr (HasQv) {
                     shared_storage.pipelines.barrier_Qv.arrive_and_expect_tx(TmaTransactionBytesQv);
                     copy(params.tma_load_Qv.with(reinterpret_cast<typename cutlass::arch::ClusterTransactionBarrier::ValueType&>(shared_storage.pipelines.barrier_Qv), 0 /*mcast_mask*/, !Split ? TMA::CacheHintSm90::EVICT_FIRST : TMA::CacheHintSm90::EVICT_LAST),
