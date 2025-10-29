@@ -10,7 +10,7 @@
 constexpr std::tuple<int, int, bool, bool> tile_size_fwd_sm90(
         int headdim, int headdim_v, bool is_causal, bool is_local, int element_size=2,
         bool v_colmajor=false, bool paged_kv_non_TMA=false, bool softcap=false) {
-    if (element_size == 2) {
+    if (element_size == 2) {/* fp16/bfloat16数据类型 */
         if (headdim <= 64) {
             // return {same_hdim ? 192 : 64, same_hdim ? 128 : 64, same_hdim, same_hdim};
             // With this workaround in Cutlass 3.8, tile size 192 x 128 got slower for non-causal, idk why
@@ -38,7 +38,7 @@ constexpr std::tuple<int, int, bool, bool> tile_size_fwd_sm90(
         } else {
             return {128, is_local ? 64 : 80, true, true};  // 128 x 80 hits the limit of smem
         }
-    } else {
+    } else {/* fp8数据类型 */
         if (headdim <= 64) {
             return {192, 160, true, true};
         } else if (headdim <= 96) {

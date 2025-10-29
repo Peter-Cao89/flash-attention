@@ -55,45 +55,51 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr bool Transpose_V = Is_FP8 && !V_colmajor;
     static constexpr bool Use_TMA_Q = !PackGQA;
     static constexpr bool Use_TMA_KV = !PagedKVNonTMA;
-    static_assert(Use_TMA_KV || CUTE_STATIC_V(size(ClusterShape{})) == 1, "If not using TMA for KV, ClusterShape must be 1");
-    static_assert(Use_TMA_KV || !V_colmajor, "If not using TMA for KV, V_colmajor is not supported");
+    static_assert(Use_TMA_KV || CUTE_STATIC_V(size(ClusterShape{})) == 1, "If not using TMA for KV, ClusterShape must be 1");/* 如果不为KV使用TMA，ClusterShape必须为1 */
+    static_assert(Use_TMA_KV || !V_colmajor, "If not using TMA for KV, V_colmajor is not supported");/* 如果 */
     static constexpr bool SameHeadDim = get<2>(TileShape_MNK{}) == kHeadDimV;
     static constexpr bool LargeHeadDimV = kHeadDimV > 256;
 
     static_assert(ArchTag::kMinComputeCapability >= 90);
 
-    static constexpr cute::GMMA::Major MmaMajorV = !Is_FP8 && !V_colmajor ? GMMA::Major::MN : GMMA::Major::K;
+    static constexpr cute::GMMA::Major MmaMajorV = !Is_FP8 && !V_colmajor ? GMMA::Major::MN : GMMA::Major::K;/* 为MMA操作定义矩阵V的布局， */
     static constexpr cute::GMMA::Major TmaMajorV = !V_colmajor ? GMMA::Major::MN : GMMA::Major::K;
 
-    static constexpr int kBlockM = get<0>(TileShape_MNK{});
-    static constexpr int kBlockN = get<1>(TileShape_MNK{});
-    static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+    /* 以下的参数需要在内存访问的局部性、并行性与寄存器压力 */
+    static constexpr int kBlockM = get<0>(TileShape_MNK{});  /* 处理的Query Block的大小 */
+    static constexpr int kBlockN = get<1>(TileShape_MNK{});  /* 加载的KV Block的大小 */
+    static constexpr int kHeadDim = get<2>(TileShape_MNK{}); /* head的维度 */
 
-    using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;
+    using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;/* 定义存储序列长度信息的类型，处理Varlen或AppendKV的情况 */
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split>;
 
-    static_assert(!LargeHeadDimV || kHeadDimV % 256 == 0);
-    static_assert(!LargeHeadDimV || kBlockM <= 64, "kBlockM must be 64 or less for large Headdim_V");
+    static_assert(!LargeHeadDimV || kHeadDimV % 256 == 0);/* $kHeadDimV$必须是256的倍数 */
+    static_assert(!LargeHeadDimV || kBlockM <= 64, "kBlockM must be 64 or less for large Headdim_V");/* 在kHeadDimV大于256时，kBlockM必须小于等于64 */
     static_assert(!LargeHeadDimV || !MmaPV_is_RS, "MmaPV must be SS for large Headdim_V");
 
     // Register bandwidth is actually a bottleneck so we don't want Q to be in registers.
     // Leaving this option here for reference.
+    /* 计算attention的QK GEMM的未归一化logits，强制使用SS模式。即QK都位于SMEM中。因为softmax涉及到复杂缩放、指数计算、行最大值的max/sum归约。为了避免寄存器溢出，全部加载到SMEM中 */
     static constexpr bool MmaQK_is_RS = false;
     // We can have MmaPV with P in smem in rmem to reduce register pressure at the cost of more smem.
     static_assert(!(!MmaPV_is_RS && Is_FP8), "MmaPV must be RS if FP8");
     static_assert(!(!MmaPV_is_RS && Transpose_V), "MmaPV must be RS if Transpose_V");
 
     // Slightly faster in this case to have WG1 use RS instead of SS to avoid waiting for the P smem write
+    // 在PV GEMM计算中WarpGroup1使用RS模式
     static constexpr bool MmaPV_use_RS_WG1 = !MmaPV_is_RS && kHeadDim == 64 && kHeadDimV == 512;
 
-    using AtomLayoutQK = Layout<Shape<Int<kBlockM / 64>, _1, _1>>;
+    /* 定义QK计算，每个CTA中WG的数量{MmaTileShape} */
+    using AtomLayoutQK = Layout<Shape<Int<kBlockM / 64>, _1, _1>>;/* kBlockM的可选值为64、128、192 */
+    /* 定义线程块的MMA布局 */
     using TiledMmaQK = decltype(cute::make_tiled_mma(
-        std::conditional_t<
-            !MmaQK_is_RS,
+        std::conditional_t</* 根据选择的源策略，选择准确的WGMMA指令 */
+            !MmaQK_is_RS,/* 根据目标tile大小 */
             decltype(cute::GMMA::ss_op_selector<Element, Element, ElementAccum, TileShape_MNK>()),
             decltype(cute::GMMA::rs_op_selector<Element, Element, ElementAccum, TileShape_MNK>())
         >{},
         AtomLayoutQK{}));
+    /* 定义PV乘法运算的，MmaTile的shape */
     using AtomLayoutPV = std::conditional_t<
         !LargeHeadDimV,
         AtomLayoutQK,
@@ -108,6 +114,7 @@ struct CollectiveMainloopFwdSm90 {
                      TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>())
         >{},
         AtomLayoutPV{}));
+    /* 定义QV乘法 */
     using TiledMmaQV = decltype(cute::make_tiled_mma(
         cute::GMMA::ss_op_selector<Element, Element, ElementAccum, TileShape_MNK_QV>(),
         AtomLayoutQK{}));
@@ -116,18 +123,20 @@ struct CollectiveMainloopFwdSm90 {
         cute::GMMA::rs_op_selector<Element, Element, ElementAccum, TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>(),
         AtomLayoutPV{}));
 
-    static constexpr int NumMmaThreadsQK = size(TiledMmaQK{});
-    static constexpr int NumMmaThreads = size(TiledMmaPV{});
+    static constexpr int NumMmaThreadsQK = size(TiledMmaQK{}); /* 计算QK MMA操作的线程数量 */
+    static constexpr int NumMmaThreads = size(TiledMmaPV{});   /* 计算 */
     static constexpr int NumProducerThreads = !Transpose_V && Use_TMA_KV && Use_TMA_Q ? cutlass::NumThreadsPerWarp : cutlass::NumThreadsPerWarpGroup;
     static_assert(NumMmaThreadsQK % cutlass::NumThreadsPerWarpGroup == 0);
     static_assert(NumMmaThreads % cutlass::NumThreadsPerWarpGroup == 0);
-    static constexpr int NumMmaWarpGroups = NumMmaThreads / cutlass::NumThreadsPerWarpGroup;
+    static constexpr int NumMmaWarpGroups = NumMmaThreads / cutlass::NumThreadsPerWarpGroup;/* 计算执行Mma需要的WarpGroups */
     static_assert(NumMmaWarpGroups == 1 || NumMmaWarpGroups == 2 || NumMmaWarpGroups == 3);
 
+    /* 选择矩阵Q在SMEM中的基础内存布局原子，以及CTA在Smem中的布局 */
     using SmemLayoutAtomQ = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
         decltype(cute::get<0>(TileShape_MNK{})), decltype(cute::get<2>(TileShape_MNK{}))>());
     using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, select<0, 2>(TileShape_MNK{})));
 
+    /* 选择矩阵K在SMEM中的基础内存布局原子，以及CTA在Smem中的布局(注意) */
     using SmemLayoutAtomK = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
         decltype(cute::get<1>(TileShape_MNK{})), decltype(cute::get<2>(TileShape_MNK{}))>());
     using SmemLayoutK = decltype(tile_to_shape(
@@ -165,13 +174,16 @@ struct CollectiveMainloopFwdSm90 {
         SmemLayoutAtomVCpAsync{},
         make_shape(shape<1>(TileShape_MNK{}), Int<kHeadDimV>{}, Int<kStages>{})));
 
+    /* 定义中间矩阵P=softmax(S)的SMEM布局 */
     using SmemLayoutAtomP = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
         decltype(cute::get<0>(TileShape_MNK{})), decltype(cute::get<1>(TileShape_MNK{}))>());
     using SmemLayoutP = decltype(tile_to_shape(SmemLayoutAtomP{}, select<0, 1>(TileShape_MNK{})));
 
+    /* 为softmax计算的每行的最大值定义SMEM布局，用于softmax的逐行归约 */
     // Only for LargeHeadDimV where WG0 sends WG1 the scales
     using SmemLayoutScale = cute::Layout<cute::Shape<Int<kBlockM>, Int<kStages>>>;
 
+    /* 定义SM90的存储指令，将部分结构P写回到SMEM中。 */
     using SmemCopyAtomP = Copy_Atom<cute::SM90_U32x4_STSM_N, Element>;
 
     // Use LDSM.T and STSM to transpose V in the case of FP8 and V being row-major.
@@ -586,25 +598,29 @@ struct CollectiveMainloopFwdSm90 {
         }
     }
 
+    /**
+     * @brief device-side函数，负责加载数据，producer角色。
+     * @details 主要职责是编排QKV的从GMEM到SMEM的异步传输，应用了TMA硬件加速以及pipeline来隐藏内存延迟
+     */
     template <typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
-    load(Params const& params,
-         MainloopPipelineK pipeline_k,
-         MainloopPipelineV pipeline_v,
-         MainloopPipelineVt pipeline_vt,
-         PipelineState& smem_pipe_write,
-         SharedStorage &shared_storage,
-         SchedulerPrefetch const& scheduler_prefetch,
-         SeqlenInfo_t const& seqlen_info,
+    load(Params const &params,           /* 设备端参数 */
+         MainloopPipelineK pipeline_k,   /* 用于异步加载Q的pipeline */
+         MainloopPipelineV pipeline_v,   /*  */
+         MainloopPipelineVt pipeline_vt, /*  */
+         PipelineState &smem_pipe_write, /* producer线程的写入pipeline的状态 */
+         SharedStorage &shared_storage,  /*  */
+         SchedulerPrefetch const &scheduler_prefetch,
+         SeqlenInfo_t const &seqlen_info,
          cute::tuple<int32_t, int32_t, int32_t, int32_t> block_coord,
          int &work_idx
          ) {
 
         // some of these are captured in lambda so can't use structured binding
-        int const m_block = get<0>(block_coord);
-        int const bidh = get<1>(block_coord);
-        int const bidb = get<2>(block_coord);
-        int const split_idx = get<3>(block_coord);
+        int const m_block = get<0>(block_coord);   /* sequence length维度的block idx */
+        int const bidh = get<1>(block_coord);      /* head维度block id */
+        int const bidb = get<2>(block_coord);      /* batch维度的block id */
+        int const split_idx = get<3>(block_coord); /* split的索引 */
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
             seqlen_info, m_block, bidb, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
@@ -617,8 +633,10 @@ struct CollectiveMainloopFwdSm90 {
             }
         }
 
+        /* 初始化SMEM中的tensor，Q,K */
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        /* 将Tensor K抓换为position独立 swizzled的布局。这是cutlass中的一个常用优化方式 */
         Tensor sK_pi = as_position_independent_swizzle_tensor(sK);
         // as_position_independent_swizzle_tensor makes address calculation easier when we do LDSM & STSM to transpose.
         // But it requires smem_vt and smem_v to be aligned to e.g 512 bytes.
@@ -650,10 +668,10 @@ struct CollectiveMainloopFwdSm90 {
         constexpr uint32_t cluster_shape_x = get<0>(ClusterShape());
         uint2 cluster_local_block_id = {block_rank_in_cluster % cluster_shape_x, block_rank_in_cluster / cluster_shape_x};
 
-        bool const is_varlen_q = Varlen && params.cu_seqlens_q;
-        bool const is_varlen_k = Varlen && params.cu_seqlens_k;
-        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mK_TMA = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, _);
+        bool const is_varlen_q = Varlen && params.cu_seqlens_q;                                            /* q是变长度 */
+        bool const is_varlen_k = Varlen && params.cu_seqlens_k;                                            /* k是变长度 */
+        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, !is_varlen_q ? bidb : 0); /* 获取Q的全局内存 */
+        Tensor mK_TMA = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, _);                /*  */
         auto shape_V = make_shape(params.headdim_v, get<0>(params.shape_K), get<2>(params.shape_K), get<3>(params.shape_K));
         Tensor mVt_TMA = params.tma_load_V.get_tma_tensor(shape_V)(_, _, bidh_kv, _);
 

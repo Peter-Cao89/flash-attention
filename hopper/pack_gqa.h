@@ -20,11 +20,9 @@ template <int kBlockM,      /* M维度block大小，即一次处理的Q序列长
           typename Element> /* 元素数据类型 */
 struct PackGQAManager {
     // We use CpAsync for Q, since TMA doesn't work there
-    /* 每次load的元素数量(128-bit) */
-    static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
-    /* 每次store的元素数量(128-bit) */
-    static constexpr int kGmemElemsPerStore = kGmemElemsPerLoad;
-    static_assert(kHeadDim % kGmemElemsPerLoad == 0, "Headdim must be a multiple of kGmemElemsPerLoad");
+    static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);                  /* 每次load的元素数量(每次向量化加载128个bit，fp16->8个,fp8->16个) */
+    static constexpr int kGmemElemsPerStore = kGmemElemsPerLoad;                                         /* 每次store的元素数量(128-bit) */
+    static_assert(kHeadDim % kGmemElemsPerLoad == 0, "Headdim must be a multiple of kGmemElemsPerLoad"); /* 确保head维度是每次加载数量的倍数 */
     // We want each "row" to have 64 elements (128 bytes, i.e. 1 cache line). E.g. if hdim=128, we want each
     // thread to have 4 loads in the M direction and 2 vectorized load in the K direction.
     // In the case of PackGQA, this reduces the number of times we need to call divmod.
@@ -38,9 +36,12 @@ struct PackGQAManager {
     // We assume threads loading the same row are in the same warp. This is for an optimization in PagedKV where
     // these threads share the same page table entry and share the work of computing pointers to paged K and paged V.
     static_assert(cutlass::NumThreadsPerWarp % kGmemThreadsPerRow == 0, "kGmemThreadsPerRow must divide NumThreadsPerWarp");
+    /* 定义Q的异步拷贝原子:使用SM80异步拷贝，操作为 */
     using GmemCopyAtomCpAsync = cute::Copy_Atom<SM80_CP_ASYNC_CACHEGLOBAL_ZFILL<uint128_t>, Element>;
     using GmemLayoutAtom = Layout<Shape <Int<NumThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
                                   Stride<Int<kGmemThreadsPerRow>, _1>>;
+
+    /* 创建拷贝Q的tiled copy对象，结合原子操作与线程布局，定义了线程如何集体加载数据 */
     using GmemTiledCopyQCpAsync = decltype(
         make_tiled_copy(GmemCopyAtomCpAsync{},
                         GmemLayoutAtom{},
@@ -55,6 +56,7 @@ struct PackGQAManager {
     //                     GmemLayoutAtomNew{},
     //                     Layout<Shape<_1, _1, Int<kGmemElemsPerLoad>>>{}));  // Val layout, 8 or 16 vals per load
 
+    /* 创建输出O的tiled copy对象，一个向量化的同步store操作 */
     using GmemTiledCopyO = decltype(
         make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{},
                         GmemLayoutAtom{},
@@ -66,9 +68,9 @@ struct PackGQAManager {
     compute_ptr(Tensor<Engine, Layout> &tensor, TensorC const &tRows,
                 cutlass::FastDivmod const &qhead_per_khead_divmod, int const thread_idx, int const m_block) {
         // tensor of shape ((qhead_per_khead, seqlen_q))
-        static constexpr int NumPtrPerThread = cute::ceil_div(CUTE_STATIC_V(cute::size(tRows)), NumThreadsPerRow);
-        using TensorType = typename Engine::value_type;
-        Tensor tPrPtr = make_tensor<TensorType const*>(Shape<Int<NumPtrPerThread>>{});
+        static constexpr int NumPtrPerThread = cute::ceil_div(CUTE_STATIC_V(cute::size(tRows)), NumThreadsPerRow); /* 每个线程的数量大小 */
+        using TensorType = typename Engine::value_type;                                                            /* 张量类型 */
+        Tensor tPrPtr = make_tensor<TensorType const *>(Shape<Int<NumPtrPerThread>>{});                            /* 每个线程负责的张量 */
         #pragma unroll
         for (int i = 0; i < NumPtrPerThread; ++i) {
             int const row = i * NumThreads + get<0>(tRows(thread_idx % NumThreadsPerRow));
