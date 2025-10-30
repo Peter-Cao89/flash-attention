@@ -95,11 +95,11 @@ struct PagedKVManager {
     int const leftpad_k;
     int const *const ptr_page_table; /* page table的指针 */
     GmemThrCopyKVCpAsync const gmem_thr_copy_kv;
-    TensorPageTable mPageTable;  /* 存放 page table的tensor */
-    TensorKV mK_paged, mV_paged; /* 存放paged K/V的tensor */
-    TensortKpK tKpK;
-    TensortVpV tVpV;
-    TensorPageOffset tPrPageOffset;
+    TensorPageTable mPageTable;     /* 存放 page table的tensor */
+    TensorKV mK_paged, mV_paged;    /* 存放paged K/V的tensor */
+    TensortKpK tKpK;                /* K的谓词线程tensor */
+    TensortVpV tVpV;                /* V的谓词线程tensor */
+    TensorPageOffset tPrPageOffset; /* page指针的偏移 */
     TensorKVPtr tPrVPtr;
     int bidb_kv_idx, bidb_kv_idx_prev, n_block_idx, n_block_idx_prev;  // Only used for TMA
 
