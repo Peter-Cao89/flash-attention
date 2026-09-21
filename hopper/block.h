@@ -13,14 +13,16 @@ struct BlockMN {
     CUTLASS_DEVICE
     cute::tuple<int, int> get_n_block_min_max(
             SeqlenInfo_t const& seqlen_info,
-            int const m_block, int const bidb, int const split_idx, int const num_splits,
+            int const m_block, /* 当前Q tile */ int const bidb, /* bidb为batch编号 */
+            int const split_idx, /*  */
+            int const num_splits, /* 备用的静态split总数 */
             int const window_size_left, int const window_size_right,
             cutlass::FastDivmod const& attention_chunk_divmod,
             cutlass::FastDivmod const& qhead_per_khead_divmod) {
 
-        int const seqlen_k = seqlen_info.seqlen_k;
-        int const seqlen_q = seqlen_info.seqlen_q;
-        int n_block_max = cute::ceil_div(seqlen_k, kBlockN);
+        int const seqlen_k = seqlen_info.seqlen_k;  /* 当前样本的有效K长度，对于追加的KV序列信息类型，这可能是旧KV与新KV的总有效程度 */
+        int const seqlen_q = seqlen_info.seqlen_q;  /* 当前样本的有效Q长度 */
+        int n_block_max = cute::ceil_div(seqlen_k, kBlockN); /* 初始化为覆盖完整K序列需要的Block数。例如Sk=130,BN=64得到3，候选Block是0、1、2 */
         if constexpr (Is_causal || Is_local) {
             int m_idx_max = (m_block + 1) * kBlockM;
             // TODO: check off-by-1 error
